@@ -9952,3 +9952,66 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
     assert [call.args[0].events for call in publisher.publish.call_args_list] == [
         [ECRemoved(mm_hashes=["cached"], medium="GPU")]
     ]
+
+
+def _mamba_align_fill_scheduler(fill_budget: bool, max_num_seqs: int = 16):
+    """Budget 1200 with 512-token Mamba blocks: a non-final chunk takes 1024."""
+    scheduler = create_scheduler(
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=1200,
+        max_model_len=2048,
+        block_size=512,
+        enable_prefix_caching=True,
+    )
+    scheduler.need_mamba_block_aligned_split = True
+    scheduler.scheduler_config.mamba_align_fill_budget = fill_budget
+    return scheduler
+
+
+def _mamba_align_fill_requests(num_short: int) -> list[Request]:
+    long_reqs = create_requests(
+        num_requests=2,
+        num_tokens=1800,
+        max_tokens=4,
+        block_size=512,
+        req_ids=["long0", "long1"],
+    )
+    short_reqs = create_requests(
+        num_requests=num_short,
+        num_tokens=100,
+        max_tokens=4,
+        block_size=512,
+        req_ids=[f"short{i}" for i in range(num_short)],
+    )
+    return long_reqs + short_reqs
+
+
+@pytest.mark.parametrize("fill_budget", [False, True])
+def test_mamba_align_fill_budget(fill_budget: bool):
+    """An unfit aligned chunk ends admission unless mamba_align_fill_budget."""
+    scheduler = _mamba_align_fill_scheduler(fill_budget)
+    for request in _mamba_align_fill_requests(num_short=1):
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    # long1 needs a whole 512-token block but only 176 tokens are left.
+    expected = {"long0": 1024}
+    if fill_budget:
+        expected["short0"] = 100
+    assert output.num_scheduled_tokens == expected
+    # long1 stays at the head of the waiting queue either way.
+    assert scheduler.waiting.peek_request().request_id == "long1"
+
+
+def test_mamba_align_fill_budget_holds_a_slot():
+    """The skipped request keeps a slot: later requests take the others only."""
+    scheduler = _mamba_align_fill_scheduler(True, max_num_seqs=3)
+    for request in _mamba_align_fill_requests(num_short=2):
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {"long0": 1024, "short0": 100}
+    assert len(scheduler.running) == 2
+    assert scheduler.waiting.peek_request().request_id == "long1"
